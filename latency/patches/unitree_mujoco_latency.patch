@@ -1,0 +1,291 @@
+diff --git a/simulate/src/latency_log.h b/simulate/src/latency_log.h
+new file mode 100644
+index 0000000..b8c71f5
+--- /dev/null
++++ b/simulate/src/latency_log.h
+@@ -0,0 +1,159 @@
++// Latency instrumentation for the XR teleop latency study (branch latency-measurement).
++// Not part of upstream unitree_mujoco. Everything is a no-op unless the
++// environment variable LATENCY_LOG_DIR is set.
++//
++// Clock: clock_gettime(CLOCK_MONOTONIC), the same clock Python's
++// time.perf_counter_ns() uses on Linux, so stamps from the teleop process and
++// this simulator can be subtracted directly.
++//
++// Logs written to $LATENCY_LOG_DIR:
++//   sim_rx.csv     every rt/lowcmd sample, stamped when the sim's own subscriber gets it
++//   sim_apply.csv  first bridge iteration that writes d->ctrl from each new sample
++//   sim_step.csv   every mj_step: start, end, simulation time
++//   sim_meta.csv   timestep and model sizes
++#pragma once
++
++#include <time.h>
++
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <mujoco/mujoco.h>
++
++namespace latency
++{
++
++inline int64_t now_ns()
++{
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
++}
++
++inline const char *log_dir()
++{
++  static const char *dir = std::getenv("LATENCY_LOG_DIR");
++  return (dir && dir[0]) ? dir : nullptr;
++}
++
++inline bool enabled() { return log_dir() != nullptr; }
++
++// Hot threads append a fixed-size row under a short lock. A detached writer
++// thread swaps the buffer out every 200 ms and writes it, so file I/O never
++// runs on the physics, bridge or DDS threads. Instances are heap-allocated and
++// never destroyed, so the writer thread cannot outlive its object at exit.
++template <size_t N>
++class CsvLog
++{
++public:
++  using Row = std::array<int64_t, N>;
++
++  CsvLog(const char *name, const char *header)
++  {
++    if (!enabled())
++      return;
++    const std::string path = std::string(log_dir()) + "/" + name;
++    file_ = std::fopen(path.c_str(), "w");
++    if (!file_)
++    {
++      std::perror(path.c_str());
++      return;
++    }
++    std::fprintf(file_, "%s\n", header);
++    std::fflush(file_);
++    buf_.reserve(8192);
++    std::thread([this] { Loop(); }).detach();
++  }
++
++  void Push(const Row &row)
++  {
++    if (!file_)
++      return;
++    std::lock_guard<std::mutex> lock(mu_);
++    buf_.push_back(row);
++  }
++
++private:
++  void Loop()
++  {
++    std::vector<Row> local;
++    local.reserve(8192);
++    for (;;)
++    {
++      std::this_thread::sleep_for(std::chrono::milliseconds(200));
++      {
++        std::lock_guard<std::mutex> lock(mu_);
++        local.swap(buf_);
++      }
++      for (const Row &r : local)
++      {
++        for (size_t i = 0; i < N; ++i)
++          std::fprintf(file_, i ? ",%lld" : "%lld", static_cast<long long>(r[i]));
++        std::fputc('\n', file_);
++      }
++      local.clear();
++      std::fflush(file_);
++    }
++  }
++
++  std::FILE *file_ = nullptr;
++  std::mutex mu_;
++  std::vector<Row> buf_;
++};
++
++inline CsvLog<3> &RxLog()
++{
++  static auto *log = new CsvLog<3>("sim_rx.csv", "pub_seq,frame_id,t_rx_ns");
++  return *log;
++}
++
++inline CsvLog<3> &ApplyLog()
++{
++  static auto *log = new CsvLog<3>("sim_apply.csv", "pub_seq,frame_id,t_apply_ns");
++  return *log;
++}
++
++inline CsvLog<4> &StepLog()
++{
++  static auto *log = new CsvLog<4>("sim_step.csv", "step,t_start_ns,t_end_ns,sim_time_ns");
++  return *log;
++}
++
++// Drop-in replacement for mj_step(m, d) in the physics loop.
++inline void TimedStep(const mjModel *m, mjData *d)
++{
++  if (!enabled())
++  {
++    mj_step(m, d);
++    return;
++  }
++  static int64_t step = 0;
++  const int64_t t0 = now_ns();
++  mj_step(m, d);
++  const int64_t t1 = now_ns();
++  StepLog().Push({step++, t0, t1, static_cast<int64_t>(std::llround(d->time * 1e9))});
++}
++
++inline void WriteSimMeta(const mjModel *m, bool busywait)
++{
++  if (!enabled() || !m)
++    return;
++  const std::string path = std::string(log_dir()) + "/sim_meta.csv";
++  std::FILE *f = std::fopen(path.c_str(), "w");
++  if (!f)
++    return;
++  std::fprintf(f, "timestep_s,nu,nq,nv,busywait,mujoco_version,t_load_ns\n");
++  std::fprintf(f, "%.9g,%d,%d,%d,%d,%s,%lld\n", m->opt.timestep, m->nu, m->nq, m->nv,
++               busywait ? 1 : 0, mj_versionString(), static_cast<long long>(now_ns()));
++  std::fclose(f);
++}
++
++} // namespace latency
+diff --git a/simulate/src/main.cc b/simulate/src/main.cc
+old mode 100755
+new mode 100644
+index 3368d91..bc0f7ed
+--- a/simulate/src/main.cc
++++ b/simulate/src/main.cc
+@@ -34,6 +34,7 @@
+ #include "array_safety.h"
+ #include "unitree_sdk2_bridge.h"
+ #include "param.h"
++#include "latency_log.h"
+ 
+ #define MUJOCO_PLUGIN_DIR "mujoco_plugin"
+ #define NUM_MOTOR_IDL_GO 20
+@@ -462,7 +463,7 @@ namespace
+               sim.speed_changed = false;
+ 
+               // run single step, let next iteration deal with timing
+-              mj_step(m, d);
++              latency::TimedStep(m, d);
+               stepped = true;
+             }
+ 
+@@ -503,7 +504,7 @@ namespace
+                 }
+ 
+                 // call mj_step
+-                mj_step(m, d);
++                latency::TimedStep(m, d);
+                 stepped = true;
+ 
+                 // break if reset
+@@ -554,6 +555,7 @@ void PhysicsThread(mj::Simulate *sim, const char *filename)
+       free(ctrlnoise);
+       ctrlnoise = static_cast<mjtNum *>(malloc(sizeof(mjtNum) * m->nu));
+       mju_zero(ctrlnoise, m->nu);
++      latency::WriteSimMeta(m, sim->busywait);
+     }
+     else
+     {
+diff --git a/simulate/src/unitree_sdk2_bridge.h b/simulate/src/unitree_sdk2_bridge.h
+index 7c13289..a30e54e 100644
+--- a/simulate/src/unitree_sdk2_bridge.h
++++ b/simulate/src/unitree_sdk2_bridge.h
+@@ -13,6 +13,7 @@
+ 
+ #include "param.h"
+ #include "physics_joystick.h"
++#include "latency_log.h"
+ 
+ #define MOTOR_SENSOR_NUM 3
+ 
+@@ -184,6 +185,7 @@ public:
+                                     m.kp() * (m.q() - mj_data_->sensordata[i]) +
+                                     m.kd() * (m.dq() - mj_data_->sensordata[i + num_motor_]);
+             }
++            on_lowcmd_applied();  // latency study: still under lowcmd->mutex_
+         }
+ 
+         // lowstate
+@@ -249,14 +251,41 @@ public:
+     std::unique_ptr<WirelessController_t> wireless_controller;
+     std::shared_ptr<LowCmd_t> lowcmd;
+     std::unique_ptr<LowState_t> lowstate;
+-    
++
++protected:
++    // Latency study hook, called right after d->ctrl is written from lowcmd->msg_.
++    virtual void on_lowcmd_applied() {}
++
+ private:
+     unitree::common::RecurrentThreadPtr thread_;
+ };
+ 
+ using Go2Bridge = RobotBridge<unitree::robot::go2::subscription::LowCmd, unitree::robot::go2::publisher::LowState>;
+ 
+-class G1Bridge : public RobotBridge<unitree::robot::g1::subscription::LowCmd, unitree::robot::g1::publisher::LowState>
++// Latency study: the sim's own rt/lowcmd subscriber, stamping each sample as it
++// lands in the command buffer. The teleop side writes frame_id into reserve[0]
++// and a per-message publish counter into reserve[1].
++class LatencyG1LowCmd : public unitree::robot::g1::subscription::LowCmd
++{
++public:
++    explicit LatencyG1LowCmd(std::string topic = "rt/lowcmd")
++    : unitree::robot::g1::subscription::LowCmd(topic) {}
++
++protected:
++    void pre_communication() override { t_rx_ns_ = latency::now_ns(); }
++    void post_communication() override
++    {
++        if (!latency::enabled())
++            return;
++        latency::RxLog().Push({static_cast<int64_t>(msg_.reserve()[1]),
++                               static_cast<int64_t>(msg_.reserve()[0]), t_rx_ns_});
++    }
++
++private:
++    int64_t t_rx_ns_ = 0;
++};
++
++class G1Bridge : public RobotBridge<LatencyG1LowCmd, unitree::robot::g1::publisher::LowState>
+ {
+ public:
+     G1Bridge(mjModel *model, mjData *data) : RobotBridge(model, data)
+@@ -320,4 +349,21 @@ public:
+     using IMUState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::IMUState_>;
+     std::unique_ptr<BmsState_t> bmsstate;
+     std::unique_ptr<IMUState_t> secondary_imustate;
++
++protected:
++    // Latency study: log the first bridge iteration that applies each new sample.
++    void on_lowcmd_applied() override
++    {
++        if (!latency::enabled())
++            return;
++        const uint32_t seq = lowcmd->msg_.reserve()[1];
++        if (seq == last_applied_seq_)
++            return;
++        last_applied_seq_ = seq;
++        latency::ApplyLog().Push({static_cast<int64_t>(seq),
++                                  static_cast<int64_t>(lowcmd->msg_.reserve()[0]), latency::now_ns()});
++    }
++
++private:
++    uint32_t last_applied_seq_ = 0xFFFFFFFFu;
+ };
